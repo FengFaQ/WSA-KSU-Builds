@@ -4,6 +4,8 @@ name: WSA custom build (KernelSU / WIF / x64 / NoGApps / Pixel 5 / zip)
 # 每一条命令/参数的出处在 docs/00-取证报告.md 中逐条标注。
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       wsabuilds_ref:
