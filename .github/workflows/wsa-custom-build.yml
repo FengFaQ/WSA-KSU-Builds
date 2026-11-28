@@ -128,9 +128,12 @@ jobs:
         run: |
           $dir = Join-Path "${{ github.workspace }}" "out\${{ needs.build.outputs.folder }}"
           foreach ($Partition in 'system','product','system_ext','vendor') {
-            $line = "SELECT VDISK FILE=\"" + "$dir\$Partition.vhdx" + "\"\r\nATTACH VDISK READONLY\r\nCOMPACT VDISK\r\nDETACH VDISK"
+            $vhd = Join-Path $dir ($Partition + '.vhdx')
+            $line = 'SELECT VDISK FILE="{0}"' -f $vhd
+            $line += [Environment]::NewLine + 'ATTACH VDISK READONLY' + [Environment]::NewLine + 'COMPACT VDISK' + [Environment]::NewLine + 'DETACH VDISK'
             Set-Content -Path "$Partition.txt" -Encoding Ascii -Value $line
-            Start-Process -NoNewWindow -Wait "diskpart.exe" -Args "/s $Partition.txt" -RedirectStandardOutput NUL
+            Get-Content "$Partition.txt"
+            Start-Process -NoNewWindow -Wait "diskpart.exe" -Args "/s $Partition.txt"
           }
 
       - name: Zip package
