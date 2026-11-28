@@ -1,0 +1,161 @@
+name: WSA custom build (KernelSU / WIF / x64 / NoGApps / Pixel 5 / zip)
+
+# 相对 MustardChef/WSABuilds 的唯一新增文件（仓库未定义 zip 产物步骤与 workflow_dispatch 表单）。
+# 每一条命令/参数的出处在 docs/00-取证报告.md 中逐条标注。
+
+on:
+  workflow_dispatch:
+    inputs:
+      wsabuilds_ref:
+        description: "MustardChef/WSABuilds commit to build from"
+        required: true
+        default: a1aeab34709f4c83f8ad6eda7cfb0cbc8212fd34
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build base then swap kernel
+    runs-on: ubuntu-latest
+    outputs:
+      folder: ${{ steps.naming.outputs.folder }}
+      zipname: ${{ steps.naming.outputs.zipname }}
+    steps:
+      - name: Checkout WSABuilds (pinned)
+        uses: actions/checkout@v7
+        with:
+          repository: MustardChef/WSABuilds
+          ref: ${{ inputs.wsabuilds_ref }}
+          path: wsabuilds
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+
+      - name: Python venv + requirements
+        working-directory: wsabuilds/MagiskOnWSAOld/scripts
+        run: |
+          set -euo pipefail
+          PYTHON_VENV_DIR="$(dirname "$PWD")/python3-env"
+          python3 -m venv "$PYTHON_VENV_DIR"
+          source "$PYTHON_VENV_DIR/bin/activate"
+          python3 -m pip install --upgrade -r requirements.txt
+          deactivate
+
+      - name: Install Ubuntu dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends e2fsprogs attr unzip qemu-utils python3-venv curl xmlstarlet aria2 jq p7zip-full
+
+      - name: Fetch and verify kernel + manager APK
+        working-directory: wsabuilds/MagiskOnWSAOld
+        run: |
+          set -euo pipefail
+          mkdir -p ../_in
+          KERNEL_URL="https://github.com/Ognisty321/WSA-Linux-Kernel/releases/download/wsa-x86_64-kpm-v0.25/kernel_resukisu_susfs_kpm_x86_64_5.15.104-windows-subsystem-for-android-20230927-WSA-ReSukiSU"
+          KERNEL_SHA="21d3a1b93ff396118fd53c2da34b7b4ee882c2ea76c5af34c8b569526669e1b8"
+          APK_URL="https://github.com/Baka-SU/BakaSU/releases/download/v4.2.0-rc1/ReSukiSU_v4.2.0-rc1_35061-x86_64-release.apk"
+          APK_SHA="17f56581d7ccb4ad2f8289b411094cb12aae4772238728baef9d3e31124b9f98"
+          curl -fL --retry 5 -o ../_in/kernel "$KERNEL_URL"
+          curl -fL --retry 5 -o ../_in/ReSukiSU_v4.2.0-rc1_35061-x86_64-release.apk "$APK_URL"
+          echo "$KERNEL_SHA  ../_in/kernel" | sha256sum -c -
+          echo "$APK_SHA  ../_in/ReSukiSU_v4.2.0-rc1_35061-x86_64-release.apk" | sha256sum -c -
+
+      - name: Build WSA x64 (WIF / NoGApps / NonRoot / redfin / NoAmazon / zip)
+        id: wsa
+        working-directory: wsabuilds/MagiskOnWSAOld
+        run: |
+          set -euo pipefail
+          chmod -R 777 ./
+          mkdir -p download
+          ./scripts/build.sh --arch x64 --release-type WIF --magisk-ver stable --gapps-brand none --root-sol none --custom-model redfin --remove-amazon --compress-format zip
+
+      - name: Install Houdini and process images
+        working-directory: wsabuilds/MagiskOnWSAOld
+        run: |
+          set -euo pipefail
+          chmod +x ./libhoudini/houdini_installer.sh
+          ./libhoudini/houdini_installer.sh "${{ steps.wsa.outputs.artifact_folder }}"
+
+      - name: Swap Tools/kernel with ReSukiSU kernel
+        working-directory: wsabuilds/MagiskOnWSAOld
+        run: |
+          set -euo pipefail
+          OUT="output/${{ steps.wsa.outputs.artifact_folder }}"
+          test -f "$OUT/AppxManifest.xml"
+          test -d "$OUT/Tools"
+          cp -f "$OUT/Tools/kernel" "$OUT/Tools/kernel.backup"
+          cp -f ../_in/kernel "$OUT/Tools/kernel"
+          echo "21d3a1b93ff396118fd53c2da34b7b4ee882c2ea76c5af34c8b569526669e1b8  $OUT/Tools/kernel" | sha256sum -c -
+
+      - name: Naming
+        id: naming
+        run: |
+          set -euo pipefail
+          echo "folder=${{ steps.wsa.outputs.artifact_folder }}" >> "$GITHUB_OUTPUT"
+          echo "zipname=${{ steps.wsa.outputs.artifact }}-ReSukiSU-kernel-v0.25" >> "$GITHUB_OUTPUT"
+
+      - name: Upload intermediate artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: wsa-output
+          path: wsabuilds/MagiskOnWSAOld/output
+
+  package:
+    name: Merge PRI, compact images, zip and release
+    runs-on: windows-latest
+    needs: build
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: wsa-output
+          path: out
+
+      - name: Merge language and density resources
+        shell: pwsh
+        run: |
+          $dir = Join-Path "${{ github.workspace }}" "out\${{ needs.build.outputs.folder }}"
+          Start-Process pwsh.exe -NoNewWindow -PassThru -Wait -Args "-ExecutionPolicy Bypass -File MakePri.ps1" -WorkingDirectory $dir
+
+      - name: Compact images
+        shell: pwsh
+        run: |
+          $dir = Join-Path "${{ github.workspace }}" "out\${{ needs.build.outputs.folder }}"
+          foreach ($Partition in 'system','product','system_ext','vendor') {
+            $line = "SELECT VDISK FILE=\"" + "$dir\$Partition.vhdx" + "\"\r\nATTACH VDISK READONLY\r\nCOMPACT VDISK\r\nDETACH VDISK"
+            Set-Content -Path "$Partition.txt" -Encoding Ascii -Value $line
+            Start-Process -NoNewWindow -Wait "diskpart.exe" -Args "/s $Partition.txt" -RedirectStandardOutput NUL
+          }
+
+      - name: Zip package
+        shell: pwsh
+        run: |
+          $name = "${{ needs.build.outputs.zipname }}"
+          7z a -tzip -mx=5 -mmt=8 -- "$name.zip" ".\out\*"
+          Get-Item "$name.zip" | Select-Object Name,Length
+
+      - name: Fetch manager APK (SHA256 gate)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/Baka-SU/BakaSU/releases/download/v4.2.0-rc1/ReSukiSU_v4.2.0-rc1_35061-x86_64-release.apk"
+          $apk = "ReSukiSU_v4.2.0-rc1_35061-x86_64-release.apk"
+          Invoke-WebRequest -Uri $url -OutFile $apk
+          $h = (Get-FileHash -Algorithm SHA256 $apk).Hash.ToLower()
+          if ($h -ne "17f56581d7ccb4ad2f8289b411094cb12aae4772238728baef9d3e31124b9f98") { throw "APK sha256 mismatch: $h" }
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.build.outputs.zipname }}
+          name: ${{ needs.build.outputs.zipname }}
+          files: |
+            ${{ needs.build.outputs.zipname }}.zip
+            ReSukiSU_v4.2.0-rc1_35061-x86_64-release.apk
+          body: |
+            Base: MustardChef/WSABuilds @ ${{ inputs.wsabuilds_ref }} (NonRoot / NoGApps / Pixel 5 / NoAmazon)
+            Kernel: Ognisty321/WSA-Linux-Kernel wsa-x86_64-kpm-v0.25 (Tools/kernel replaced, SHA256 pinned)
+            Manager: BakaSU ReSukiSU v4.2.0-rc1 (35061) x86_64 APK (SHA256 pinned)
